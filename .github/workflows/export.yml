@@ -1,0 +1,86 @@
+name: Export DoltHub IV
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "smoke (10 days, ~1 min, nothing saved) or full"
+        default: "smoke"
+
+permissions:
+  contents: write
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pull daily IV from DoltHub (resumable, saves progress every ~200 days)
+        env:
+          MODE: ${{ github.event.inputs.mode }}
+        run: |
+          git config user.name "export-bot"; git config user.email "export-bot@users.noreply.github.com"
+          python3 - <<'EOF'
+          import csv, json, os, subprocess, sys, time, datetime as dt, urllib.request, urllib.parse
+          T = """SPY QQQ IWM DIA NVDA AAPL MSFT GOOG NFLX META TSLA AMD QCOM AVGO INTC PYPL SNAP ZM DOCU PTON DIS BA 
+          JPM GS BAC XOM CVX LLY UNH JNJ PFE CAT DE GE RTX LMT WMT COST HD KO PG NKE SBUX XLE XLF XLK A ABT 
+          ACE ADI ADM ADP ADSK AKAM ALL AME AMT AON AVP AZO BEN BF-B BHI BKNG BNY CCL CI CNX CSX CTRA D DFS 
+          DNB DOW DPS DRI DTV ECL EOG EQT ESRX ETN EW EXC EXPD FDX FLIR FOSL FTR GAS GM GME GPC GRMN HAL HBAN 
+          HCBK HPQ HSP ITW JCI JWN KIM KMB KMI KSU LHX LLL LM LRCX LUMN LVLT MA MAT MET MKC MU MUR NBR NEM 
+          NFX NOC NWL NWSA OI OMC PBCT PCG PEP PGR PH PLL PPG PRGO PSX PVH RF RL RRC SE SEE SHW SNA SNI SRE 
+          SWK SWY T TAP TEG TFC TFCF TGNA TMO TPR TRIP TROW TRV TXN URBN URI VIAB VNO WAT WMB XEC XL XYL ACN 
+          ADBE CRM INTU RMD SAP TSM AMZN MRK MCD HON MMM GD COP SLB MS C WFC AXP V CSCO ORCL IBM VZ CMCSA 
+          ABBV BMY AMGN GILD MDT SYK BSX ISRG DHR BDX ZBH BAX""".split()
+          mode = os.environ.get("MODE", "smoke")
+          base = "https://www.dolthub.com/api/v1alpha1/post-no-preference/options/master?q="
+          syms = ",".join(f"'{s}'" for s in T)
+          path = "dolt_iv.csv" if mode == "full" else "/tmp/smoke.csv"
+          start, end = dt.date(2015, 1, 1), dt.date.today()
+          if mode != "full":
+              start, end = dt.date(2024, 3, 1), dt.date(2024, 3, 14)
+          if mode == "full" and os.path.exists(path):                     # resume
+              last = max(r["date"] for r in csv.DictReader(open(path))) if os.path.getsize(path) > 40 else None
+              if last: start = dt.date.fromisoformat(last[:10]) + dt.timedelta(days=1); print("resuming from", start)
+          new = not os.path.exists(path) or os.path.getsize(path) < 40
+          out = open(path, "a", newline=""); w = csv.writer(out)
+          if new: w.writerow(["date", "act_symbol", "iv_current", "hv_current"])
+          def save(msg):
+              out.flush()
+              if mode != "full": return
+              subprocess.run(["git", "add", path, "dolt_failed_dates.txt"], check=False)
+              if subprocess.run(["git", "commit", "-m", msg]).returncode == 0:
+                  subprocess.run(["git", "pull", "--rebase"], check=False); subprocess.run(["git", "push"], check=False)
+          failed, n, days, d = [], 0, 0, start
+          while d <= end:
+              if d.weekday() < 5:
+                  sql = (f"SELECT date,act_symbol,iv_current,hv_current FROM volatility_history "
+                         f"WHERE date='{d}' AND act_symbol IN ({syms})")
+                  ok = False
+                  for attempt in range(6):
+                      try:
+                          r = json.load(urllib.request.urlopen(base + urllib.parse.quote(sql), timeout=90))
+                          if r.get("query_execution_status", "Success") != "Success":
+                              raise RuntimeError(r.get("query_execution_message", "query error"))
+                          for row in r.get("rows", []):
+                              w.writerow([row["date"], row["act_symbol"], row["iv_current"], row["hv_current"]]); n += 1
+                          ok = True; break
+                      except Exception as e:
+                          print(d, "retry", attempt, str(e)[:80]); time.sleep(4 * (attempt + 1))
+                  if not ok: failed.append(str(d))
+                  days += 1
+                  time.sleep(0.25)
+                  if days % 200 == 0:
+                      open("dolt_failed_dates.txt", "w").write("\n".join(failed))
+                      print(d, "rows so far", n); save(f"DoltHub IV through {d}")
+              d += dt.timedelta(days=1)
+          open("dolt_failed_dates.txt", "w").write("\n".join(failed))
+          save("DoltHub IV export complete"); out.close()
+          print(f"rows {n}, business days {days}, failed days {len(failed)}")
+          if mode != "full":
+              print(open(path).read()[:1500])
+              if n == 0: sys.exit("SMOKE FAILED: no rows came back")
+              print("SMOKE OK -> run again with mode = full")
+          elif days and len(failed) / days > 0.05:
+              sys.exit(f"{len(failed)} failed days (>5%). Re-run: it resumes and the rows saved so far are kept.")
+          EOF
