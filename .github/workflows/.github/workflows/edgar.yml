@@ -1,0 +1,235 @@
+name: Export EDGAR (insider trades + prices + filing text changes)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "smoke (~3 min, nothing saved), insiders, text, or both"
+        default: "smoke"
+  schedule:
+    - cron: "17 7 * * 1"          # weekly refresh, Monday 07:17 UTC (runs 'both', resumes)
+
+permissions:
+  contents: write
+
+env:
+  SEC_UA: "OptionsbotResearch your-email@example.com"   # <-- PUT YOUR EMAIL HERE (SEC requires a contact)
+  MODE: ${{ github.event.inputs.mode || 'both' }}
+
+jobs:
+  insiders:
+    if: ${{ (github.event.inputs.mode || 'both') != 'text' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install pandas requests yfinance
+      - name: Insider trades (SEC Form 3/4/5 quarterly data sets) + prices for insider-buy issuers
+        run: |
+          git config user.name "edgar-bot"; git config user.email "edgar-bot@users.noreply.github.com"
+          python - <<'EOF'
+          import io, os, subprocess, sys, time, zipfile, datetime as dt
+          import pandas as pd, requests
+          UA, MODE = os.environ["SEC_UA"], os.environ["MODE"]
+          if "example.com" in UA: sys.exit("Put your email in SEC_UA at the top of edgar.yml first.")
+          s = requests.Session(); s.headers["User-Agent"] = UA
+          def commit(paths, msg):
+              if MODE == "smoke": return
+              subprocess.run(["git", "add", *paths], check=False)
+              if subprocess.run(["git", "commit", "-m", msg]).returncode == 0:
+                  for _ in range(3):
+                      subprocess.run(["git", "pull", "--rebase"], check=False)
+                      if subprocess.run(["git", "push"]).returncode == 0: break
+          bases = ["https://www.sec.gov/files/structureddata/data/insider-transactions-data-sets/",
+                   "https://dcm.sec.gov/files/structureddata/data/insider-transactions-data-sets/"]
+          os.makedirs("data/insiders", exist_ok=True)
+          today = dt.date.today()
+          years = [2024] if MODE == "smoke" else range(2006, today.year + 1)
+          for y in years:
+              f_out = f"data/insiders/{y}.csv.gz"
+              if MODE != "smoke" and os.path.exists(f_out) and y < today.year - 1:
+                  print("have", y); continue                                  # resume: old years don't change
+              parts = []
+              for q in ([1] if MODE == "smoke" else range(1, 5)):
+                  name = f"{y}q{q}_form345.zip"; data = None
+                  for b in bases:
+                      for k in range(3):
+                          try:
+                              r = s.get(b + name, timeout=180)
+                              if r.status_code == 200 and r.content[:2] == b"PK": data = r.content
+                              break
+                          except Exception as e:
+                              print("retry", name, e); time.sleep(5 * (k + 1))
+                      if data: break
+                  time.sleep(0.5)
+                  if data is None: print("not published", name); continue
+                  z = zipfile.ZipFile(io.BytesIO(data))
+                  def rd(n):
+                      f = [x for x in z.namelist() if x.upper().endswith(n)][0]
+                      return pd.read_csv(z.open(f), sep="\t", dtype=str, on_bad_lines="skip", low_memory=False)
+                  sub, own, tr = rd("SUBMISSION.TSV"), rd("REPORTINGOWNER.TSV"), rd("NONDERIV_TRANS.TSV")
+                  tr = tr[tr.TRANS_CODE.isin(["P", "S"])]
+                  pick = lambda d, cols: d[[c for c in cols if c in d]]
+                  df = (pick(tr, ["ACCESSION_NUMBER", "TRANS_DATE", "TRANS_CODE", "TRANS_SHARES", "TRANS_PRICEPERSHARE",
+                                  "TRANS_ACQUIRED_DISP_CD", "SHRS_OWND_FOLWNG_TRANS", "DIRECT_INDIRECT_OWNERSHIP"])
+                        .merge(pick(sub, ["ACCESSION_NUMBER", "FILING_DATE", "PERIOD_OF_REPORT", "ISSUERCIK", "ISSUERNAME",
+                                          "ISSUERTRADINGSYMBOL", "DOCUMENT_TYPE", "AFF10B5ONE"]), on="ACCESSION_NUMBER", how="left")
+                        .merge(pick(own, ["ACCESSION_NUMBER", "RPTOWNERCIK", "RPTOWNERNAME", "RPTOWNER_RELATIONSHIP",
+                                          "RPTOWNER_TITLE"]).drop_duplicates("ACCESSION_NUMBER"), on="ACCESSION_NUMBER", how="left"))
+                  parts.append(df); print(name, "P/S rows:", len(df), " purchases:", (df.TRANS_CODE == "P").sum())
+              if parts:
+                  out = pd.concat(parts)
+                  if MODE == "smoke":
+                      print(out.head(5).to_string()); print("columns:", list(out.columns))
+                  else:
+                      out.to_csv(f_out, index=False, compression="gzip"); commit([f_out], f"EDGAR insiders {y}")
+          # ---------------- prices for every issuer with an insider buy since 2014 (+ SPY, text universe)
+          import yfinance as yf
+          syms = set()
+          files = [f for f in os.listdir("data/insiders") if f[:4].isdigit() and int(f[:4]) >= 2014]
+          for f in files:
+              d = pd.read_csv("data/insiders/" + f, dtype=str, usecols=lambda c: c in ("TRANS_CODE", "ISSUERTRADINGSYMBOL"))
+              syms |= set(d[d.TRANS_CODE == "P"].ISSUERTRADINGSYMBOL.dropna().str.upper().str.strip())
+          if os.path.exists("data/text/similarity.csv"):
+              syms |= set(pd.read_csv("data/text/similarity.csv", usecols=["ticker"]).ticker.str.upper())
+          syms = sorted(x.replace(".", "-") for x in syms if x and x.replace(".", "").replace("-", "").isalpha() and len(x) <= 6)
+          syms = ["SPY"] + [x for x in syms if x != "SPY"]
+          if MODE == "smoke": syms = ["SPY", "AAPL", "JPM", "XOM", "LLY"]
+          print("price symbols:", len(syms))
+          frames, missing = [], []
+          for i in range(0, len(syms), 100):
+              chunk, px = syms[i:i + 100], None
+              for k in range(4):
+                  try:
+                      px = yf.download(chunk, start="2013-01-01", auto_adjust=True, progress=False, threads=True)["Close"]
+                      if isinstance(px, pd.Series): px = px.to_frame(chunk[0])
+                      break
+                  except Exception as e:
+                      print("yfinance retry", k, str(e)[:100]); time.sleep(30 * (k + 1))
+              if px is None: missing += chunk; continue
+              px = px.dropna(axis=1, how="all"); missing += [c for c in chunk if c not in px.columns]
+              frames.append(px.astype("float32")); print("prices", i, px.shape); time.sleep(3)
+          if frames:
+              allp = pd.concat(frames, axis=1); allp = allp.loc[:, ~allp.columns.duplicated()]
+              print("got prices for", allp.shape[1], "symbols; missing", len(missing))
+              if MODE == "smoke":
+                  print(allp.tail(3).to_string())
+              else:
+                  os.makedirs("data/prices", exist_ok=True)
+                  for y, g in allp.groupby(allp.index.year):
+                      g.round(4).to_csv(f"data/prices/{y}.csv.gz", compression="gzip")
+                  open("data/prices/missing.txt", "w").write("\n".join(missing))
+                  commit(["data/prices"], "prices for insider-buy issuers")
+          if MODE == "smoke": print("SMOKE OK (insiders + prices)")
+          EOF
+
+  text:
+    needs: insiders
+    if: ${{ always() && (github.event.inputs.mode || 'both') != 'insiders' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install pandas requests
+      - name: 10-K / 10-Q text changes ("Lazy Prices"), resumable, commits every 10 companies
+        run: |
+          git config user.name "edgar-bot"; git config user.email "edgar-bot@users.noreply.github.com"
+          git pull --rebase || true
+          python - <<'EOF'
+          import os, re, sys, time, html, math, collections, subprocess
+          import pandas as pd, requests
+          UA, MODE = os.environ["SEC_UA"], os.environ["MODE"]
+          if "example.com" in UA: sys.exit("Put your email in SEC_UA at the top of edgar.yml first.")
+          s = requests.Session(); s.headers["User-Agent"] = UA
+          TICKERS = """A ABT ADI ADM ADP ADSK AKAM ALL AME AMT AON AZO BEN BF-B BKNG BNY CCL CI CNX CSX
+          AAPL ACN ADBE CRM GOOG INTU LRCX META MSFT NFLX NVDA RMD SAP TSLA TSM JPM XOM
+          AMZN WMT KO PG JNJ PFE MRK UNH HD MCD NKE SBUX DIS BA CAT DE GE HON MMM RTX LMT GD NOC
+          CVX COP SLB GS MS BAC C WFC AXP V MA INTC AMD QCOM AVGO TXN CSCO ORCL IBM T VZ CMCSA
+          LLY ABBV BMY AMGN GILD MDT SYK BSX ISRG TMO DHR BDX ZBH EW BAX""".split()
+          if MODE == "smoke": TICKERS = ["AAPL", "JPM"]
+          def commit(msg):
+              if MODE == "smoke": return
+              subprocess.run(["git", "add", "data/text"], check=False)
+              if subprocess.run(["git", "commit", "-m", msg]).returncode == 0:
+                  for _ in range(3):
+                      subprocess.run(["git", "pull", "--rebase"], check=False)
+                      if subprocess.run(["git", "push"]).returncode == 0: break
+          def get(url, tries=4):
+              for k in range(tries):
+                  try:
+                      r = s.get(url, timeout=120); time.sleep(0.12)
+                      if r.status_code == 200: return r
+                  except Exception as e:
+                      print("retry", url[-60:], e)
+                  time.sleep(2 * (k + 1))
+              return None
+          m = get("https://www.sec.gov/files/company_tickers.json").json()
+          cik = {v["ticker"].upper().replace(".", "-"): int(v["cik_str"]) for v in m.values()}
+          os.makedirs("data/text", exist_ok=True)
+          out_f = "data/text/similarity.csv" if MODE != "smoke" else "/tmp/sim.csv"
+          done = set(pd.read_csv(out_f, dtype=str).accession) if os.path.exists(out_f) else set()
+          def tokens(t):
+              t = re.sub(r"(?is)<(script|style).*?</\1>", " ", t)
+              t = html.unescape(re.sub(r"(?s)<[^>]+>", " ", t)).lower()
+              return re.findall(r"[a-z]{2,}", t)
+          def sims(a, b):
+              ca, cb = collections.Counter(a), collections.Counter(b)
+              dot = sum(v * cb.get(k, 0) for k, v in ca.items())
+              na = math.sqrt(sum(v * v for v in ca.values())); nb = math.sqrt(sum(v * v for v in cb.values()))
+              sa, sb = set(a), set(b)
+              return (dot / (na * nb) if na and nb else float("nan"), len(sa & sb) / len(sa | sb) if sa | sb else float("nan"))
+          rows, t0 = [], time.time()
+          def work(t):
+              global rows
+              c = cik.get(t)
+              if not c: print("no CIK for", t); return
+              sub = get(f"https://data.sec.gov/submissions/CIK{c:010d}.json")
+              if sub is None: return
+              j = sub.json(); fr = [j["filings"]["recent"]]
+              for f in j["filings"].get("files", []):
+                  x = get("https://data.sec.gov/submissions/" + f["name"])
+                  if x is not None: fr.append(x.json())
+              fl = pd.concat([pd.DataFrame({k: v for k, v in d.items() if isinstance(v, list)}) for d in fr])
+              fl = fl[fl.form.isin(["10-K", "10-Q"]) & (fl.filingDate >= "2001-01-01")].copy()
+              fl["reportDate"] = pd.to_datetime(fl.reportDate, errors="coerce")
+              fl = fl.dropna(subset=["reportDate"]).sort_values("reportDate")
+              if MODE == "smoke": fl = fl.tail(10)
+              cache = {}
+              def doc(r):
+                  if r.accessionNumber not in cache:
+                      u = f"https://www.sec.gov/Archives/edgar/data/{c}/{r.accessionNumber.replace('-', '')}/{r.primaryDocument}"
+                      x = get(u); cache[r.accessionNumber] = tokens(x.text) if x is not None else None
+                      if len(cache) > 6: cache.pop(next(iter(cache)))
+                  return cache[r.accessionNumber]
+              for form in ("10-K", "10-Q"):
+                  g = fl[fl.form == form].reset_index(drop=True)
+                  for i, r in g.iterrows():
+                      if r.accessionNumber in done: continue
+                      lag = (r.reportDate - g.reportDate).dt.days
+                      cand = g[(lag >= 330) & (lag <= 400)]
+                      if cand.empty: continue
+                      p = cand.iloc[-1]; a, b = doc(r), doc(p)
+                      if not a or not b: continue
+                      cs, jc = sims(a, b)
+                      rows.append(dict(ticker=t, cik=c, form=form, accession=r.accessionNumber, filing_date=r.filingDate,
+                                       report_date=r.reportDate.date(), prev_accession=p.accessionNumber,
+                                       sim_cosine=round(cs, 5), sim_jaccard=round(jc, 5), len_ratio=round(len(a) / len(b), 4)))
+          for n_t, t in enumerate(TICKERS, 1):
+              try:
+                  work(t)
+              except Exception as e:
+                  print("ERROR", t, str(e)[:200])
+              print(f"{t}: total new rows {len(rows)}  ({time.time() - t0:.0f}s)")
+              if rows and (n_t % 10 == 0 or n_t == len(TICKERS)):
+                  new = pd.DataFrame(rows)
+                  allr = pd.concat([pd.read_csv(out_f), new]) if os.path.exists(out_f) else new
+                  allr.drop_duplicates("accession").to_csv(out_f, index=False)
+                  done |= set(new.accession); rows = []
+                  commit(f"EDGAR text similarity through {t}")
+          if MODE == "smoke":
+              print(pd.read_csv(out_f).to_string()); print("SMOKE OK (text)")
+          EOF
