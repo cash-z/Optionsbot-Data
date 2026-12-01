@@ -24,6 +24,7 @@ jobs:
       - name: Fetch prices for every insider-buy issuer that is still missing
         env:
           MODE: ${{ github.event.inputs.mode || 'full' }}
+          PYTHONUNBUFFERED: "1"
         run: |
           git config user.name "prices-bot"; git config user.email "prices-bot@users.noreply.github.com"
           python - <<'EOF'
@@ -69,30 +70,40 @@ jobs:
                   g.astype("float32").round(4).to_csv(f"data/prices/{y}.csv.gz", compression="gzip")
               with open("data/prices/no_data.txt", "w") as fh: fh.write("\n".join(sorted(dead | set(empty))))
               commit(f"prices: {have.shape[1]} symbols" + (" (final)" if final else ""))
-          CH, wait = 25, 5
+          CH, wait, last_save = 25, 5, time.time()
+          def fetch(syms):
+              for k in range(6):
+                  try:
+                      px = yf.download(syms, start="2013-01-01", auto_adjust=True, progress=False, threads=False)["Close"]
+                      if isinstance(px, pd.Series): px = px.to_frame(syms[0])
+                      return px.dropna(axis=1, how="all")
+                  except Exception as e:
+                      sleep = min(60 * 2 ** k, 900); print(f"error ({str(e)[:60]}), sleeping {sleep}s"); time.sleep(sleep)
+              return None
+          def yahoo_ok():
+              p = fetch(["SPY"]); return p is not None and "SPY" in p.columns
           for n, i in enumerate(range(0, len(todo), CH), 1):
               if time.time() - T0 > BUDGET: print("time budget reached; re-run to continue"); break
               chunk = todo[i:i + CH]
-              for attempt in range(4):                                     # retry a silently-empty chunk
-                  px = None
-                  for k in range(6):
-                      try:
-                          px = yf.download(chunk, start="2013-01-01", auto_adjust=True, progress=False, threads=False)["Close"]
-                          if isinstance(px, pd.Series): px = px.to_frame(chunk[0])
-                          break
-                      except Exception as e:
-                          sleep = min(60 * 2 ** k, 900); print(f"throttled ({str(e)[:60]}), sleeping {sleep}s"); time.sleep(sleep)
-                  if px is None: break
-                  px = px.dropna(axis=1, how="all")
-                  if len([c for c in chunk if c in px.columns]) or len(chunk) <= 3: break
-                  wait = min(wait * 2, 300); print(f"empty chunk -> likely throttled, waiting {wait}s then retrying"); time.sleep(wait)
+              px = fetch(chunk)
               if px is None: print("gave up on chunk", chunk[0], "(re-run later)"); continue
               got = [c for c in chunk if c in px.columns]
-              if not got and len(chunk) > 3: print("still empty after retries; leaving for the next run"); continue
-              empty += [c for c in chunk if c not in px.columns]
-              new.append(px.astype("float64")); wait = max(5, wait // 2)
-              print(f"chunk {n}: got {len(got)}/{len(chunk)}  total new so far {sum(x.shape[1] for x in new)}")
-              if n % 10 == 0: save()
+              if not got:
+                  # empty batch: dead tickers, or Yahoo throttling? Ask Yahoo for SPY to tell the difference.
+                  if yahoo_ok():
+                      print(f"chunk {n}: all {len(chunk)} have no data (Yahoo is fine) -> marked dead")
+                      empty += chunk
+                  else:
+                      wait = min(max(wait, 30) * 2, 600); print(f"chunk {n}: Yahoo throttling, waiting {wait}s"); time.sleep(wait)
+                      px = fetch(chunk)
+                      got = [] if px is None else [c for c in chunk if c in px.columns]
+                      if not got: print("still throttled; leaving this chunk for the next run"); continue
+              if got:
+                  empty += [c for c in chunk if c not in px.columns]
+                  new.append(px.astype("float64")); wait = max(5, wait // 2)
+              print(f"chunk {n}/{-(-len(todo) // CH)}: got {len(got)}/{len(chunk)}  new so far {sum(x.shape[1] for x in new)}  dead so far {len(empty)}")
+              if time.time() - last_save > 600:                     # save every 10 minutes, whatever happened
+                  save(); last_save = time.time()
               time.sleep(wait)
           save(final=True)
           print(f"done: {have.shape[1]} symbols with prices; {len(empty)} newly marked as no data")
