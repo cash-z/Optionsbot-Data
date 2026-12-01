@@ -1,0 +1,100 @@
+name: Fill missing prices (gentle, resumable)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "full = fetch every missing ticker; smoke = 5 tickers, saves nothing"
+        type: choice
+        options: [full, smoke]
+        default: full
+
+permissions:
+  contents: write
+
+jobs:
+  prices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install pandas yfinance
+      - name: Fetch prices for every insider-buy issuer that is still missing
+        env:
+          MODE: ${{ github.event.inputs.mode || 'full' }}
+        run: |
+          git config user.name "prices-bot"; git config user.email "prices-bot@users.noreply.github.com"
+          python - <<'EOF'
+          import glob, os, subprocess, sys, time
+          import pandas as pd, yfinance as yf
+          MODE = os.environ["MODE"].strip().lower(); print("MODE =", MODE)
+          T0 = time.time(); BUDGET = 320 * 60                       # stop cleanly before GitHub's 6h limit
+          def commit(msg):
+              if MODE != "full": return
+              subprocess.run(["git", "add", "data/prices"], check=False)
+              if subprocess.run(["git", "commit", "-m", msg]).returncode == 0:
+                  for _ in range(3):
+                      subprocess.run(["git", "pull", "--rebase"], check=False)
+                      if subprocess.run(["git", "push"]).returncode == 0: break
+          # ---- what we need
+          want = set()
+          for f in glob.glob("data/insiders/*.csv.gz"):
+              if int(os.path.basename(f)[:4]) < 2014: continue
+              d = pd.read_csv(f, dtype=str, usecols=lambda c: c in ("TRANS_CODE", "ISSUERTRADINGSYMBOL"))
+              want |= set(d[d.TRANS_CODE == "P"].ISSUERTRADINGSYMBOL.dropna().str.upper().str.strip())
+          if os.path.exists("data/text/similarity.csv"):
+              want |= set(pd.read_csv("data/text/similarity.csv", usecols=["ticker"]).ticker.str.upper())
+          want = {s.replace(".", "-") for s in want if s and s.replace(".", "").replace("-", "").isalpha() and len(s) <= 6}
+          want.add("SPY")
+          # ---- what we have
+          files = sorted(glob.glob("data/prices/[12][0-9][0-9][0-9].csv.gz"))
+          have = pd.concat([pd.read_csv(f, index_col=0, parse_dates=True) for f in files]).sort_index() if files else pd.DataFrame()
+          have = have[~have.index.duplicated()]
+          dead = set(open("data/prices/no_data.txt").read().split()) if os.path.exists("data/prices/no_data.txt") else set()
+          todo = sorted(want - set(have.columns) - dead)
+          print(f"want {len(want)}, have {have.shape[1]}, known-dead {len(dead)}, to fetch {len(todo)}")
+          if MODE == "smoke": todo = todo[:5]
+          new, empty = [], []
+          def save(final=False):
+              global have, new
+              if new:
+                  have = pd.concat([have] + new, axis=1)
+                  have = have.loc[:, ~have.columns.duplicated()]
+                  new = []
+              if MODE != "full": return
+              os.makedirs("data/prices", exist_ok=True)
+              for y, g in have.groupby(have.index.year):
+                  g.astype("float32").round(4).to_csv(f"data/prices/{y}.csv.gz", compression="gzip")
+              with open("data/prices/no_data.txt", "w") as fh: fh.write("\n".join(sorted(dead | set(empty))))
+              commit(f"prices: {have.shape[1]} symbols" + (" (final)" if final else ""))
+          CH, wait = 25, 5
+          for n, i in enumerate(range(0, len(todo), CH), 1):
+              if time.time() - T0 > BUDGET: print("time budget reached; re-run to continue"); break
+              chunk = todo[i:i + CH]
+              for attempt in range(4):                                     # retry a silently-empty chunk
+                  px = None
+                  for k in range(6):
+                      try:
+                          px = yf.download(chunk, start="2013-01-01", auto_adjust=True, progress=False, threads=False)["Close"]
+                          if isinstance(px, pd.Series): px = px.to_frame(chunk[0])
+                          break
+                      except Exception as e:
+                          sleep = min(60 * 2 ** k, 900); print(f"throttled ({str(e)[:60]}), sleeping {sleep}s"); time.sleep(sleep)
+                  if px is None: break
+                  px = px.dropna(axis=1, how="all")
+                  if len([c for c in chunk if c in px.columns]) or len(chunk) <= 3: break
+                  wait = min(wait * 2, 300); print(f"empty chunk -> likely throttled, waiting {wait}s then retrying"); time.sleep(wait)
+              if px is None: print("gave up on chunk", chunk[0], "(re-run later)"); continue
+              got = [c for c in chunk if c in px.columns]
+              if not got and len(chunk) > 3: print("still empty after retries; leaving for the next run"); continue
+              empty += [c for c in chunk if c not in px.columns]
+              new.append(px.astype("float64")); wait = max(5, wait // 2)
+              print(f"chunk {n}: got {len(got)}/{len(chunk)}  total new so far {sum(x.shape[1] for x in new)}")
+              if n % 10 == 0: save()
+              time.sleep(wait)
+          save(final=True)
+          print(f"done: {have.shape[1]} symbols with prices; {len(empty)} newly marked as no data")
+          if MODE == "smoke": print("SMOKE OK")
+          EOF
