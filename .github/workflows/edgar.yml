@@ -13,7 +13,7 @@ permissions:
   contents: write
 
 env:
-  SEC_UA: "OptionsbotResearch your-email@example.com"   # <-- PUT YOUR EMAIL HERE (SEC requires a contact)
+  SEC_UA: "OptionsbotResearch nilezaki3@gmail.com"   # <-- PUT YOUR EMAIL HERE (SEC requires a contact)
   MODE: ${{ github.event.inputs.mode || 'both' }}
 
 jobs:
